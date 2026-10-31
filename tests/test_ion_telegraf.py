@@ -177,6 +177,21 @@ def test_relay_readings(relay: Simulator) -> None:
 
 
 @needs_simulator
+def test_relay_harmonics(relay: Simulator) -> None:
+    program = Program(*relay_args(relay, "--no-events", "--harmonics"))
+    points = program.points(lambda found: len(measurements(found, "ion_smart_relay_harmonics")) >= 4 * 51)
+    assert program.stop() == (0, "")
+    harmonics = measurements(points, "ion_smart_relay_harmonics")[: 4 * 51]
+    assert [(tags["channel"], tags["harmonic"]) for _, tags, _, _ in harmonics] == [
+        (str(channel), str(harmonic)) for channel in (1, 2, 3, 4) for harmonic in range(51)
+    ]
+    assert all(set(fields) == {"voltage", "current"} and "." in fields["voltage"] for _, _, fields, _ in harmonics)
+    fundamental = harmonics[1]  # channel 1, harmonic 1
+    assert 0.3 < float(fundamental[2]["voltage"]) < 0.4
+    assert all(when is None for _, _, _, when in harmonics)
+
+
+@needs_simulator
 def test_relay_events(relay: Simulator) -> None:
     program = Program(*relay_args(relay))
     started(program)

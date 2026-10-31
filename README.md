@@ -69,6 +69,7 @@ ion_telegraf.py hanblue ADDRESS [--port PORT]
 | `--ca-cert FILE` | The certificate authority that signed the relay's HTTPS certificate |
 | `--client-cert FILE` and `--client-key FILE` | A client certificate and its key, for a relay that only accepts clients with a certificate |
 | `--no-events` | Only readings, without the relay's events |
+| `--harmonics` | Also the spectrum of each channel's voltage and current, at each interval: 204 points per relay |
 | `--state-file FILE` | Where the program keeps how far it has read the relay's events, so that it carries on from there after a restart. Telegraf must be able to write to the file's folder, as it can to `/var/lib/telegraf` when it was installed from its packages. |
 
 The relay's passcode comes from the environment variable `ION_PASSCODE`, which the `environment` line in the relay's block sets. The program doesn't take it as an option, because other users of the computer can read a program's options.
@@ -97,6 +98,14 @@ Measured values are always floats, and flags, indexes and tariff numbers are int
 | `manual` | 1 while the channel takes switch commands, 0 while it follows its timetable. Left out when the relay's firmware doesn't say. |
 
 The program skips a reading whose measurements are more than 30 seconds old, which points to a fault inside the relay, and logs a warning.
+
+### iON Smart Relay harmonics
+
+`ion_smart_relay_harmonics`, with `--harmonics`: one point per channel and harmonic at each interval, 204 points per relay. Tags: `serial`, `channel` (1 to 4) and `harmonic` (0 to 50: 0 is the DC component, 1 the fundamental). Like the readings, the points carry no time of their own, and stale ones are skipped.
+
+| Field | Value |
+|---|---|
+| `voltage`, `current` | The magnitude of that harmonic in the channel's voltage or current, on the relay's own scale from 0 to 1. Divide it by the same channel's harmonic 1 to get it as a share of the fundamental. |
 
 ### iON Smart Relay events
 

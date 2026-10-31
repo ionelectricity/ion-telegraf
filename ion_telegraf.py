@@ -40,6 +40,7 @@ from ion_lan import (
     PowerQualityKind,
     RelayChanged,
     RelayEvent,
+    RelayHarmonics,
     RelayMode,
     RelayReading,
     SmartRelay,
@@ -143,6 +144,16 @@ def relay_reading_lines(serial: str, reading: RelayReading) -> List[str]:
     return [text for text in lines if text]
 
 
+def relay_harmonics_lines(serial: str, harmonics: RelayHarmonics) -> List[str]:
+    """One point per channel and harmonic: 0 is the DC component, 1 the fundamental."""
+    lines = []
+    for channel in harmonics.channels:
+        for harmonic, (voltage, current) in enumerate(zip(channel.voltage, channel.current)):
+            tags = {"serial": serial, "channel": channel.channel, "harmonic": harmonic}
+            lines.append(line("ion_smart_relay_harmonics", tags, Fields().number("voltage", voltage).number("current", current)))
+    return [text for text in lines if text]
+
+
 def relay_event_lines(serial: str, event: RelayEvent) -> List[str]:
     lines: List[Optional[str]] = []
     if isinstance(event, PowerQualityEvent):
@@ -235,19 +246,21 @@ class Trouble:
     """Reports a device that fails once, not at every request, and reports when it
     answers again."""
 
-    def __init__(self, host: str) -> None:
+    def __init__(self, host: str, what: str = "", back: str = "answering again.") -> None:
         self._host = host
+        self._what = what
+        self._back = back
         self._message: Optional[str] = None
 
     def failed(self, exc: Exception) -> None:
         message = sentence(str(exc) or type(exc).__name__)
         if message != self._message:
-            report("E!", f"{self._host}: {message}")
+            report("E!", f"{self._host}: {self._what}{message}")
         self._message = message
 
     def recovered(self) -> None:
         if self._message is not None:
-            report("I!", f"{self._host}: answering again.")
+            report("I!", f"{self._host}: {self._back}")
         self._message = None
 
 
@@ -316,12 +329,14 @@ def save_cursor(path: str, serial: str, cursor: EventCursor) -> None:
 # The devices
 
 class RelaySource:
-    def __init__(self, relay: SmartRelay, *, events: bool, state_file: Optional[str]) -> None:
+    def __init__(self, relay: SmartRelay, *, events: bool, state_file: Optional[str], harmonics: bool = False) -> None:
         self._relay = relay
         self._events = events
         self._state_file = state_file
+        self._harmonics = harmonics
         self._serial: Optional[str] = None
         self._trouble = Trouble(relay.host)
+        self._harmonics_trouble = Trouble(relay.host, "can't read the harmonics: ", "reading the harmonics again.")
         self.follower: Optional[EventFollower] = None
 
     def gather(self) -> List[str]:
@@ -341,6 +356,8 @@ class RelaySource:
                              " which points to a fault inside the relay.")
             else:
                 lines += relay_reading_lines(self._serial, reading)
+                if self._harmonics:
+                    lines += self._gather_harmonics(self._serial)
         if self.follower is not None and self._serial is not None:
             last: Optional[EventCursor] = None
             for event in self.follower.take():
@@ -352,6 +369,15 @@ class RelaySource:
                 except OSError as exc:
                     report("E!", f"Can't write {self._state_file}: {exc}")
         return lines
+
+    def _gather_harmonics(self, serial: str) -> List[str]:
+        try:
+            harmonics = self._relay.read_harmonics()
+        except (IonLanError, OSError) as exc:
+            self._harmonics_trouble.failed(exc)
+            return []
+        self._harmonics_trouble.recovered()
+        return [] if harmonics.stale else relay_harmonics_lines(serial, harmonics)
 
     def stop(self) -> None:
         if self.follower is not None:
@@ -404,6 +430,8 @@ def arguments() -> argparse.ArgumentParser:
     relay.add_argument("--client-cert", metavar="FILE", help="a client certificate, for a relay that asks for one")
     relay.add_argument("--client-key", metavar="FILE", help="that certificate's key")
     relay.add_argument("--no-events", action="store_true", help="readings only, without the relay's events")
+    relay.add_argument("--harmonics", action="store_true",
+                       help="also the spectrum of each channel's voltage and current, at each interval")
     relay.add_argument("--state-file", metavar="FILE",
                        help="where to keep how far the events have been read, so that a restart carries on from there")
     hanblue = devices.add_parser("hanblue", help="a HANblue meter reader")
@@ -431,7 +459,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 args.address, port=args.port, https=https, passcode=os.environ.get(PASSCODE_VARIABLE) or None,
                 ca_cert=args.ca_cert, client_cert=args.client_cert, client_key=args.client_key,
             )
-            source = RelaySource(client, events=not args.no_events, state_file=args.state_file)
+            source = RelaySource(client, events=not args.no_events, state_file=args.state_file, harmonics=args.harmonics)
         else:
             client = HANblue(args.address, port=args.port)
             source = HANblueSource(client)
