@@ -13,9 +13,10 @@ clock changes.
       signal = "STDIN"
       data_format = "influx"
 
-It reaches the devices through the ion-lan package. Messages go to stderr with
-the level prefixes that Telegraf reads: E! for errors, W! for warnings, I! for
-information.
+It reaches the devices through the ion-lan package, version 0.2.0 or newer, and
+only reads them: it never switches a relay or changes a relay group's mode.
+Messages go to stderr with the level prefixes that Telegraf reads: E! for errors,
+W! for warnings, I! for information.
 """
 
 import argparse
@@ -30,23 +31,27 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, TextIO, Union
 
-from ion_lan import (
-    DeviceEvent,
-    EventCursor,
-    HANblue,
-    IonLanError,
-    MeterReading,
-    PowerQualityEvent,
-    PowerQualityKind,
-    RelayChanged,
-    RelayEvent,
-    RelayHarmonics,
-    RelayMode,
-    RelayReading,
-    SmartRelay,
-)
+try:
+    from ion_lan import (
+        DeviceEvent,
+        EventCursor,
+        HANblue,
+        IonLanError,
+        MeterReading,
+        PowerQualityEvent,
+        PowerQualityKind,
+        RelayChanged,
+        RelayEvent,
+        RelayGroup,
+        RelayHarmonics,
+        RelayReading,
+        SmartRelay,
+    )
+except ImportError as missing:  # no ion-lan, or one from before relay groups
+    sys.stderr.write(f"E! ion_telegraf.py needs the ion-lan package, version 0.2.0 or newer ({missing}).\n")
+    sys.exit(2)
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 PASSCODE_VARIABLE = "ION_PASSCODE"
 EVENTS_RETRY_SECONDS = 60.0
@@ -123,6 +128,7 @@ class Fields(dict):  # type: ignore[type-arg]
 # Points
 
 def relay_reading_lines(serial: str, reading: RelayReading) -> List[str]:
+    """One point per channel (its measurements), then one per relay group that exists (its state)."""
     lines = []
     for channel in reading.channels:
         fields = (
@@ -138,10 +144,29 @@ def relay_reading_lines(serial: str, reading: RelayReading) -> List[str]:
             .number("voltage_thd", channel.voltage_thd)
             .number("current_thd", channel.current_thd)
             .flag("relay_on", channel.relay_on)
-            .flag("manual", None if channel.mode is None else channel.mode is RelayMode.MANUAL)
         )
-        lines.append(line("ion_smart_relay", {"serial": serial, "channel": channel.channel}, fields))
+        tags = {"serial": serial, "channel": channel.channel, "group": channel.group}
+        lines.append(line("ion_smart_relay", tags, fields))
+    lines += [line("ion_smart_relay_group", {"serial": serial, "group": group.group}, group_fields(group))
+              for group in reading.groups]
     return [text for text in lines if text]
+
+
+def group_fields(group: RelayGroup) -> Fields:
+    """A relay group's state. Every field is in every point, so the latest point tells the whole state:
+    texts are empty and pending_on is left out when there is nothing to say."""
+    return (
+        Fields()
+        .flag("on", group.on)
+        .flag("pending", group.pending is not None)
+        .flag("pending_on", group.pending)
+        .text("mode", group.mode.value)
+        .text("mode_cause", group.mode_cause or "")
+        .text("mode_pending", "" if group.mode_pending is None else group.mode_pending.value)
+        .flag("locked", group.locked)
+        .flag("switchable", group.switchable)
+        .text("channels", ",".join(str(channel) for channel in group.channels))
+    )
 
 
 def relay_harmonics_lines(serial: str, harmonics: RelayHarmonics) -> List[str]:
@@ -204,7 +229,11 @@ def hanblue_lines(device_id: str, reading: MeterReading) -> List[str]:
     lines = [line("ion_hanblue", tags, meter)]
     for phase in reading.phases:
         fields = (
-            Fields().number("voltage", phase.voltage).number("current", phase.current).number("active_power", phase.active_power)
+            Fields()
+            .number("voltage", phase.voltage)
+            .number("current", phase.current)
+            .number("active_power", phase.active_power)
+            .number("power_factor", phase.power_factor)
         )
         lines.append(line("ion_hanblue_phase", {**tags, "phase": phase.phase}, fields))
     for tariff in reading.tariffs:

@@ -11,3 +11,4 @@ venv/
 
 # File system
 .DS_Store
+.venv*/
