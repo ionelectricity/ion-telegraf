@@ -7,10 +7,12 @@ The repository holds two files:
 - `ion_telegraf.py`, a small program that Telegraf runs with its [execd input](https://github.com/influxdata/telegraf/tree/master/plugins/inputs/execd). It reaches the devices through the [ion-lan](https://github.com/ionelectricity/ion-lan) Python package, so it works over plain HTTP or HTTPS, with the relay's passcode and with client certificates. When the devices' local API changes, the package changes, and this configuration stays the same.
 - `telegraf.conf`, a configuration with one input for a relay, one for a HANblue and an InfluxDB output.
 
+The input only reads. It never switches a relay or changes a relay group's mode: use the iON app, or the ion-lan package, for that.
+
 ## Requirements
 
 - Telegraf 1.32 or newer. Older versions from 1.28 work too, but log every message from the program as an error.
-- Python 3.9 or newer on the computer that runs Telegraf.
+- Python 3.9 or newer on the computer that runs Telegraf, with the ion-lan package, version 0.2.0 or newer.
 - Devices that this computer can reach on the network. Use their IP addresses: names that end in `.local` don't resolve on every network.
 
 ## Install
@@ -78,15 +80,15 @@ The relay's passcode comes from the environment variable `ION_PASSCODE`, which t
 
 ## Metrics
 
-Measured values are always floats, and flags, indexes and tariff numbers are integers, so a field never changes type in InfluxDB. Flags are 1 or 0, not booleans, so that queries can average and add them. Telegraf adds its `host` tag to every point.
+Measured values are always floats, flags, indexes and tariff numbers are integers, and modes are text, so a field never changes type in InfluxDB. Flags are 1 or 0, not booleans, so that queries can average and add them. Telegraf adds its `host` tag to every point.
 
 ### iON Smart Relay readings
 
-`ion_smart_relay`, one point per channel at each interval. Tags: `serial`, the relay's serial number, and `channel`, 1 to 4. The points carry no time of their own: Telegraf gives them the time it gathered them.
+`ion_smart_relay`, one point per channel at each interval. Tags: `serial`, the relay's serial number; `channel`, 1 to 4; and `group`, the relay group the channel is in, 1 to 4. The points carry no time of their own: Telegraf gives them the time it gathered them.
 
 | Field | Value |
 |---|---|
-| `voltage` | RMS voltage, in V. On a three-phase relay, channel 4 reads neutral to earth. |
+| `voltage` | RMS voltage, in V |
 | `current` | RMS current, in A |
 | `active_power` | Active power, in W. It's negative while the channel exports, for example behind a solar inverter. |
 | `apparent_power` | Apparent power, in VA |
@@ -95,9 +97,39 @@ Measured values are always floats, and flags, indexes and tariff numbers are int
 | `energy_imported`, `energy_exported` | The channel's energy counters, in Wh |
 | `voltage_thd`, `current_thd` | Total harmonic distortion of the voltage and of the current, as a ratio: 0.05 is 5 % |
 | `relay_on` | 1 while the channel's relay is on, so that power flows, and 0 while it's off |
-| `manual` | 1 while the channel takes switch commands, 0 while it follows its timetable. Left out when the relay's firmware doesn't say. |
 
-The program skips a reading whose measurements are more than 30 seconds old, which points to a fault inside the relay, and logs a warning.
+The program skips a reading whose measurements are more than 30 seconds old, which points to a fault inside the relay, and logs a warning. It skips that reading's group points too.
+
+### iON Smart Relay groups
+
+The relay switches its channels in relay groups. Each channel is in one group, the channels of a group switch together, and each group has a mode that says what drives it. An installer sets the groups up; as the relay leaves the factory, each channel is a group of its own.
+
+`ion_smart_relay_group`, one point per group that exists at each interval, after the channels' points. Tags: `serial` and `group`, 1 to 4. Every point carries every field below except `pending_on`, so the latest point of a group tells its whole state.
+
+| Field | Value |
+|---|---|
+| `on` | 1 while the group's relays are on, 0 while they're off |
+| `pending` | 1 while a switch command is still under way, 0 otherwise |
+| `pending_on` | The state that command moves the group to, 1 or 0. Only while `pending` is 1. |
+| `mode` | What drives the group, as text: see below |
+| `mode_cause` | Why demand management acted (such as `demandcontrol`) or which protection tripped (such as `overvoltage`), as the relay names it; empty otherwise |
+| `mode_pending` | The mode a mode change is on its way to; empty while no change is under way |
+| `locked` | 1 while the group is locked: a protection tripped, or someone switched it by hand on the panel. It takes no command until it is released. |
+| `switchable` | 1 while the group takes switch commands, 0 otherwise |
+| `channels` | The group's channels, as text such as `1,2,3` |
+
+| `mode` | What drives the group |
+|---|---|
+| `schedule` | The relay's schedule |
+| `manual_override` | Switch commands, from the iON app or another client |
+| `managed` | The relay's demand management, within the limits it was given |
+| `schedule_override` | A switch command on top of the schedule, until the schedule's next event (only on firmware built for it) |
+| `timetable` | The measuring chip's own timetable |
+| `local_control` | Someone switched the group by hand on the panel. Locked. |
+| `fault` | A protection tripped; `mode_cause` says which. Locked. |
+| `unknown` | A mode the ion-lan package doesn't know |
+
+When an installer regroups the channels, the new groups show within a minute: the channels' `group` tags change, a group that no longer has channels gets no more points, and a new group starts getting them. The program keeps running.
 
 ### iON Smart Relay harmonics
 
@@ -114,7 +146,7 @@ A thread of the program follows the relay's event logs, so no event is lost betw
 | Measurement | Tags | Fields |
 |---|---|---|
 | `ion_smart_relay_power_quality`: a voltage event on one channel | `channel`, and `kind`: `interruption`, `dip`, `swell`, `rapid_voltage_change` or `other` | `duration` in seconds; `voltage` in V, which is the residual voltage of a dip or an interruption, the peak of a swell, or the largest change of a rapid voltage change; `steady_state_change`, the difference between the steady voltages before and after, in V; `raw_type`, the relay's name for an event of the kind `other` |
-| `ion_smart_relay_switching`: one point for each channel that switched, for whatever reason, such as a command, the timetable or the protection | `channel` | `on`: 1 if the channel switched on, 0 if it switched off |
+| `ion_smart_relay_switching`: one point for each channel that switched, for whatever reason: a command, the schedule, demand management, a switch on the panel or a protection | `channel` | `on`: 1 if the channel switched on, 0 if it switched off |
 | `ion_smart_relay_device_event`: the relay powered up, or its clock was set or synchronised | `kind`: `power_up`, `clock_changed`, `clock_synchronized` or `other` | `clock_before` and `clock_after`, ISO 8601 times, when the relay logged them |
 
 The program passes on the events that the relay logs from the time it first reaches the relay. With `--state-file`, it saves how far it has read after each interval with events, and a restart carries on from there, including the events that the relay logged while the program wasn't running. The relay keeps its latest 4096 system events and 1024 voltage events.
@@ -126,7 +158,7 @@ The HANblue reports what the meter sent it when it last read the meter. A field 
 | Measurement | Tags | Fields |
 |---|---|---|
 | `ion_hanblue`: the whole installation | | `supply_on`, 1 while the meter's own breaker lets power through; `active_power` in W, negative while exporting; `reactive_power` in var; `apparent_power` in VA; `current` in A, summed over the phases; `power_factor`, 0 to 1; `frequency` in Hz; `neutral_current` in A; `energy_imported` and `energy_exported` in Wh, the meter's counters over all tariffs; `reactive_energy_imported` and `reactive_energy_exported` in varh; `active_tariff`, the tariff in force, numbered from 1 |
-| `ion_hanblue_phase`: each phase the meter reports | `phase`, 1 to 3 | `voltage` in V, `current` in A, `active_power` in W |
+| `ion_hanblue_phase`: each phase the meter reports | `phase`, 1 to 3 | `voltage` in V, `current` in A, `active_power` in W, `power_factor`, 0 to 1 |
 | `ion_hanblue_tariff`: each tariff the meter reports | `tariff`, numbered from 1 | `energy_imported` and `energy_exported` in Wh |
 
 ## Messages
@@ -139,18 +171,18 @@ The program writes its messages to Telegraf's log, as errors, warnings or inform
 
 ## Tests
 
-The tests run the program the way Telegraf does, against the simulated devices from the ion-lan repository. They need Python 3.9 or newer. Get the ion-lan repository next to this one, then run the tests in this repository's folder:
+The tests run the program the way Telegraf does, against the simulated devices from the ion-lan repository, version 0.2.0 or newer. They need Python 3.9 or newer. Get the ion-lan repository next to this one, then run the tests in this repository's folder:
 
 ```bash
 git clone https://github.com/ionelectricity/ion-lan ../ion-lan
 python3 -m venv .venv
-.venv/bin/pip install pytest ../ion-lan/python
+.venv/bin/pip install pytest -e ../ion-lan/python
 ION_LAN_SIMULATOR=../ion-lan/simulator/ion_sim.py .venv/bin/python -m pytest
 ```
 
-Without `ION_LAN_SIMULATOR`, only the tests that need no device run.
+Without `ION_LAN_SIMULATOR`, only the tests that need no device run. The tests also check that the program sends the relay nothing but reads.
 
-`telegraf.conf` has also been tried in Telegraf 1.40.2, against the simulated devices. Neither the program nor the configuration has been tried with a real relay or HANblue yet.
+Neither the program nor the configuration has been tried with a real relay or HANblue yet. [docs/NOTES.md](docs/NOTES.md) says what was tried, and how.
 
 ## Licence
 
