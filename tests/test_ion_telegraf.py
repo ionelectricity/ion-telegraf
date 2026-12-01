@@ -24,8 +24,10 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from ion_lan import RelayGroup, RelayMode  # noqa: E402
+
 import ion_telegraf  # noqa: E402
-from ion_telegraf import Fields, line  # noqa: E402
+from ion_telegraf import Fields, group_fields, line  # noqa: E402
 
 PROGRAM = ROOT / "ion_telegraf.py"
 SIMULATOR = os.environ.get("ION_LAN_SIMULATOR")
@@ -34,12 +36,30 @@ needs_simulator = pytest.mark.skipif(not SIMULATOR, reason="ION_LAN_SIMULATOR na
 Point = Tuple[str, Dict[str, str], Dict[str, str], Optional[int]]
 
 
+def split(text: str, separator: str) -> List[str]:
+    """Split line protocol on `separator`, but not inside a quoted string or after a backslash."""
+    parts, current, quoted, escaped = [], "", False, False
+    for char in text:
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == '"':
+            quoted = not quoted
+        elif char == separator and not quoted:
+            parts.append(current)
+            current = ""
+            continue
+        current += char
+    return parts + [current]
+
+
 def parse(text: str) -> Point:
-    """One line of line protocol, as the program writes it: values without spaces."""
-    parts = text.rstrip("\n").split(" ")
+    """One line of line protocol. Field values stay as written: 230.0, 1i, "text"."""
+    parts = split(text.rstrip("\n"), " ")
     assert len(parts) in (2, 3), text
-    measurement, *tags = parts[0].split(",")
-    fields = dict(field.split("=", 1) for field in parts[1].split(","))
+    measurement, *tags = split(parts[0], ",")
+    fields = dict(field.split("=", 1) for field in split(parts[1], ","))
     return measurement, dict(tag.split("=", 1) for tag in tags), fields, int(parts[2]) if len(parts) == 3 else None
 
 
@@ -63,6 +83,25 @@ def test_line_protocol_times_in_nanoseconds() -> None:
     assert line("m", {}, {"v": 1.5}, when) == "m v=1.5 1793455391403000000\n"
 
 
+def test_group_fields_tell_the_whole_state() -> None:
+    quiet = RelayGroup(group=1, channels=(1, 2, 3), on=True, pending=None, mode=RelayMode.SCHEDULE,
+                       mode_cause=None, mode_pending=None)
+    assert group_fields(quiet) == {
+        "on": 1, "pending": 0, "mode": "schedule", "mode_cause": "", "mode_pending": "",
+        "locked": 0, "switchable": 0, "channels": "1,2,3",
+    }
+    tripped = RelayGroup(group=2, channels=(4,), on=False, pending=True, mode=RelayMode.FAULT,
+                         mode_cause="overvoltage", mode_pending=RelayMode.MANUAL_OVERRIDE)
+    assert group_fields(tripped) == {
+        "on": 0, "pending": 1, "pending_on": 1, "mode": "fault", "mode_cause": "overvoltage",
+        "mode_pending": "manual_override", "locked": 1, "switchable": 0, "channels": "4",
+    }
+    text = line("ion_smart_relay_group", {"serial": "S1", "group": 1}, group_fields(quiet))
+    assert text == ('ion_smart_relay_group,group=1,serial=S1 on=1i,pending=0i,mode="schedule",mode_cause="",'
+                    'mode_pending="",locked=0i,switchable=0i,channels="1,2,3"\n')
+    assert parse(text)[2]["channels"] == '"1,2,3"'
+
+
 # The program against the simulator
 
 class Simulator:
@@ -84,6 +123,11 @@ class Simulator:
         with urllib.request.urlopen(request, timeout=5) as answer:
             assert answer.status == 200
 
+    def requests(self) -> Dict[str, int]:
+        """Every request the device got so far ("METHOD /path": how many), outside the simulator's own."""
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/__sim/state", timeout=5) as answer:
+            return dict(json.load(answer)["requests"])
+
     def stop(self) -> None:
         self.process.terminate()
         self.process.wait(timeout=5)
@@ -91,7 +135,16 @@ class Simulator:
 
 @pytest.fixture
 def relay() -> Iterator[Simulator]:
+    """A relay as it leaves the factory: each channel is a group of its own."""
     simulator = Simulator("relay", "--refresh", "0.5", "--apply-delay", "0.2")
+    yield simulator
+    simulator.stop()
+
+
+@pytest.fixture
+def grouped() -> Iterator[Simulator]:
+    """A relay whose channels 1 to 3 are group 1 (on), and channel 4 group 2 (off)."""
+    simulator = Simulator("relay", "--refresh", "0.5", "--apply-delay", "0.2", "--groups", "1,1,1,2")
     yield simulator
     simulator.stop()
 
@@ -157,23 +210,71 @@ def started(program: Program) -> None:
     time.sleep(1.0)
 
 
+def latest_groups(points: List[Point]) -> Dict[str, Dict[str, str]]:
+    """The fields of the last point of each group, by group number."""
+    return {tags["group"]: fields for _, tags, fields, _ in measurements(points, "ion_smart_relay_group")}
+
+
+QUIET_GROUP = {"pending": "0i", "mode_cause": '""', "mode_pending": '""', "locked": "0i", "switchable": "0i"}
+
+
 @needs_simulator
-def test_relay_readings(relay: Simulator) -> None:
-    program = Program(*relay_args(relay, "--no-events"))
-    points = program.points(lambda found: len(measurements(found, "ion_smart_relay")) >= 4)
+def test_relay_readings(grouped: Simulator) -> None:
+    program = Program(*relay_args(grouped, "--no-events"))
+    points = program.points(lambda found: len(measurements(found, "ion_smart_relay_group")) >= 2)
     assert program.stop() == (0, "")
     readings = measurements(points, "ion_smart_relay")[:4]
-    assert [tags for _, tags, _, _ in readings] == [{"channel": str(n), "serial": "SIM00001"} for n in (1, 2, 3, 4)]
+    assert [tags for _, tags, _, _ in readings] == [
+        {"channel": str(n), "group": group, "serial": "SIM00001"} for n, group in ((1, "1"), (2, "1"), (3, "1"), (4, "2"))
+    ]
     first = readings[0][2]
     assert set(first) == {
         "voltage", "current", "active_power", "apparent_power", "power_factor", "frequency",
-        "energy_imported", "energy_exported", "voltage_thd", "current_thd", "relay_on", "manual",
+        "energy_imported", "energy_exported", "voltage_thd", "current_thd", "relay_on",
     }
     assert 200 < float(first["voltage"]) < 260
     assert "." in first["energy_imported"] and "." in first["energy_exported"]  # floats, even when whole
-    assert [fields["relay_on"] for _, _, fields, _ in readings] == ["1i", "1i", "0i", "0i"]
-    assert [fields["manual"] for _, _, fields, _ in readings] == ["0i"] * 4  # all follow their timetables
+    assert [fields["relay_on"] for _, _, fields, _ in readings] == ["1i", "1i", "1i", "0i"]
     assert all(when is None for _, _, _, when in readings)  # Telegraf gives them the time it gathers them
+
+    groups = measurements(points, "ion_smart_relay_group")[:2]
+    assert [tags for _, tags, _, _ in groups] == [{"group": "1", "serial": "SIM00001"}, {"group": "2", "serial": "SIM00001"}]
+    assert groups[0][2] == {"on": "1i", "mode": '"schedule"', "channels": '"1,2,3"', **QUIET_GROUP}
+    assert groups[1][2] == {"on": "0i", "mode": '"schedule"', "channels": '"4"', **QUIET_GROUP}
+    assert all(when is None for _, _, _, when in groups)
+
+
+@needs_simulator
+def test_group_points_follow_the_relay(grouped: Simulator) -> None:
+    """Locks, causes and an installer's regrouping show at the next intervals; nothing is switched."""
+    program = Program(*relay_args(grouped, "--no-events"))
+    program.points(lambda found: len(measurements(found, "ion_smart_relay_group")) >= 2)
+    grouped.control({"fault": {"2": "overvoltage"}, "chip_mode": {"1": "managed_demandcontrol"}})
+    points = program.points(lambda found: latest_groups(found).get("2", {}).get("mode") == '"fault"'
+                            and latest_groups(found).get("1", {}).get("mode") == '"managed"')
+    groups = latest_groups(points)
+    assert groups["1"] == {**groups["1"], "mode_cause": '"demandcontrol"', "locked": "0i", "switchable": "0i"}
+    assert groups["2"] == {**groups["2"], "on": "0i", "mode_cause": '"overvoltage"', "locked": "1i", "switchable": "0i"}
+
+    grouped.control({"local_control": {"1": True}})
+    points = program.points(lambda found: latest_groups(found).get("1", {}).get("mode") == '"local_control"')
+    assert latest_groups(points)["1"]["locked"] == "1i"
+
+    grouped.control({"groups": [1, 2, 2, 3]})  # an installer regroups the channels
+    points = program.points(lambda found: set(latest_groups(found)) == {"1", "2", "3"})
+    readings = measurements(points, "ion_smart_relay")[-4:]
+    assert [tags["group"] for _, tags, _, _ in readings] == ["1", "2", "2", "3"]
+    assert [latest_groups(points)[n]["channels"] for n in ("1", "2", "3")] == ['"1"', '"2,3"', '"4"']
+    code, errors = program.stop()
+    assert code == 0 and "E!" not in errors, errors
+    assert set(grouped.requests()) <= READS  # read only: no PATCH, no other write
+
+
+# What a read-only client may ask a relay: device info, the live and info pages, the event logs, the groups.
+READS = {
+    "GET /api/deviceInfo", "POST /api/readInfo", "POST /api/readFile",
+    "GET /api/relays/groups", "GET /api/relays", "GET /api/relays/modes",
+}
 
 
 @needs_simulator
@@ -198,12 +299,13 @@ def test_relay_events(relay: Simulator) -> None:
     before = time.time()
     relay.control({
         "pq_event": {"channel": 3, "type": "DIP", "duration": 70, "value": 175.5, "dvss": 4},
-        "timetable": {"1": False},  # channel 1 follows its timetable, which now switches it off
+        "timetable": {"1": False},  # group 1 (channel 1) is on its schedule, whose next event switches it off
     })
     points = program.points(lambda found: bool(
         measurements(found, "ion_smart_relay_power_quality") and measurements(found, "ion_smart_relay_switching")
     ))
     assert program.stop() == (0, "")
+    assert set(relay.requests()) <= READS
     (dip,) = measurements(points, "ion_smart_relay_power_quality")
     assert dip[1] == {"channel": "3", "kind": "dip", "serial": "SIM00001"}
     assert dip[2] == {"duration": "0.07", "voltage": "175.5", "steady_state_change": "4.0", "index": "0i"}
@@ -272,7 +374,10 @@ def test_hanblue() -> None:
     assert meter[1] == {"device_id": "sim-hanblue-0001"}
     assert meter[2]["supply_on"] == "1i" and meter[2]["active_tariff"].endswith("i")
     assert "." in meter[2]["active_power"] and "." in meter[2]["energy_imported"]
-    assert [tags["phase"] for _, tags, _, _ in measurements(points, "ion_hanblue_phase")[:3]] == ["1", "2", "3"]
+    phases = measurements(points, "ion_hanblue_phase")[:3]
+    assert [tags["phase"] for _, tags, _, _ in phases] == ["1", "2", "3"]
+    assert set(phases[0][2]) == {"voltage", "current", "active_power", "power_factor"}
+    assert 0 <= float(phases[0][2]["power_factor"]) <= 1
     assert measurements(points, "ion_hanblue_tariff")[0][1] == {"device_id": "sim-hanblue-0001", "tariff": "1"}
 
 
