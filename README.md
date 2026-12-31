@@ -187,7 +187,16 @@ Version 0.3 of the input runs on version 0.3 of the ion-lan package, which names
 
 Measurement names, field names, field types and the other tags stay as they were: `serial`, `harmonic`, `kind`, and the `device_id`, `phase` and `tariff` of the HANblue® points.
 
-Tag values are part of a series' identity, so InfluxDB keeps the points written by 0.3 in new series, next to those of 0.2. A query, dashboard or alert that names a channel or a group by number, such as `channel = '1'`, finds only the points from before the upgrade: name the id instead, `channel = 'channel1'`. One that groups by `channel` or `group` shows the old and the new series apart. Telegraf's own filters on these tags, such as `tagpass` and `tagdrop`, also need the ids: `channel = ["channel1"]`. To read a channel's points from before and after the upgrade together, match both values, as in InfluxQL: `WHERE "channel" = '1' OR "channel" = 'channel1'`.
+Tag values are part of a series' identity, so InfluxDB keeps the points written by 0.3 in new series, next to those of 0.2. A query, dashboard or alert that names a channel or a group by number, such as `channel = '1'`, finds only the points from before the upgrade: name the id instead, `channel = 'channel1'`. One that groups by `channel` or `group` shows the old and the new series apart. Telegraf's own filters on these tags, such as `tagpass` and `tagdrop`, also need the ids: `channel = ["channel1"]`. To read a channel's points from before and after the upgrade together, match both values, as in InfluxQL: `WHERE "channel" = '1' OR "channel" = 'channel1'`. In Flux, rename the old values as you read them, and the points of each channel from before and after the upgrade come in one table (write your bucket's name):
+
+```flux
+from(bucket: "telegraf")
+  |> range(start: -30d)
+  |> filter(fn: (r) => r._measurement == "ion_smart_relay" and r._field == "active_power")
+  |> map(fn: (r) => ({r with channel: if r.channel =~ /^[1-4]$/ then "channel" + r.channel else r.channel}))
+  |> group(columns: ["serial", "channel"])
+  |> sort(columns: ["_time"])
+```
 
 ## Tests
 
