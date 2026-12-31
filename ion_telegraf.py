@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A Telegraf input for iON devices: the iON Smart Relay and the HANblue meter reader.
+"""A Telegraf input for iON devices: the iON Circuits relay and the HANblue® meter reader.
 
 Telegraf runs this program with its execd input and signal = "STDIN". At each of
 Telegraf's intervals it writes a newline, and the program answers with the device's
@@ -8,13 +8,15 @@ relay's events as they happen: relays switching, voltage events, power-ups and
 clock changes.
 
     [[inputs.execd]]
-      command = ["/opt/ion-telegraf/bin/python", "/opt/ion-telegraf/ion_telegraf.py", "relay", "192.168.1.50"]
+      command = ["/opt/ion-telegraf/venv/bin/python", "/opt/ion-telegraf/ion_telegraf.py", "relay", "192.168.1.50"]
       environment = ["ION_PASSCODE=12345678"]
       signal = "STDIN"
       data_format = "influx"
 
-It reaches the devices through the ion-lan package, version 0.2.0 or newer, and
-only reads them: it never switches a relay or changes a relay group's mode.
+It reaches the devices through the ion-lan package (ion-lan-python), version 0.3,
+and only reads them: it never switches a relay or changes a relay group's mode.
+Channels and relay groups are named by id, as ion-lan 0.3 names them, never
+numbered (ion-lan#7): the points are tagged channel=channel1 and group=group1.
 Messages go to stderr with the level prefixes that Telegraf reads: E! for errors,
 W! for warnings, I! for information.
 """
@@ -33,8 +35,10 @@ from typing import Dict, List, Optional, TextIO, Union
 
 try:
     from ion_lan import (
+        Channel,
         DeviceEvent,
         EventCursor,
+        Group,
         HANblue,
         IonLanError,
         MeterReading,
@@ -47,11 +51,14 @@ try:
         RelayReading,
         SmartRelay,
     )
-except ImportError as missing:  # no ion-lan, or one from before relay groups
-    sys.stderr.write(f"E! ion_telegraf.py needs the ion-lan package, version 0.2.0 or newer ({missing}).\n")
+except ImportError as missing:  # no ion-lan, or one from before channel and group ids, such as 0.2
+    _found = getattr(sys.modules.get("ion_lan"), "__version__", None)
+    _why = f"found {_found}" if _found else str(missing)
+    sys.stderr.write(f"E! ion_telegraf.py needs the ion-lan package, version 0.3, which names channels and relay groups by id"
+                     f" ({_why}).\n")
     sys.exit(2)
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 PASSCODE_VARIABLE = "ION_PASSCODE"
 EVENTS_RETRY_SECONDS = 60.0
@@ -127,10 +134,16 @@ class Fields(dict):  # type: ignore[type-arg]
 
 # Points
 
+def _id(member: Union[Channel, Group]) -> str:
+    """A channel's or a relay group's id, as the points name it: "channel1", "group1", never a number."""
+    return member.value
+
+
 def relay_reading_lines(serial: str, reading: RelayReading) -> List[str]:
-    """One point per channel (its measurements), then one per relay group that exists (its state)."""
+    """One point per channel (its measurements), then one per relay group that exists (its state),
+    tagged with their ids. The readings' channels and groups are mappings keyed by id: loop over their values."""
     lines = []
-    for channel in reading.channels:
+    for channel in reading.channels.values():
         fields = (
             Fields()
             .number("voltage", channel.voltage)
@@ -145,16 +158,17 @@ def relay_reading_lines(serial: str, reading: RelayReading) -> List[str]:
             .number("current_thd", channel.current_thd)
             .flag("relay_on", channel.relay_on)
         )
-        tags = {"serial": serial, "channel": channel.channel, "group": channel.group}
+        tags = {"serial": serial, "channel": _id(channel.channel), "group": _id(channel.group)}
         lines.append(line("ion_smart_relay", tags, fields))
-    lines += [line("ion_smart_relay_group", {"serial": serial, "group": group.group}, group_fields(group))
-              for group in reading.groups]
+    lines += [line("ion_smart_relay_group", {"serial": serial, "group": _id(group.group)}, group_fields(group))
+              for group in reading.groups.values()]
     return [text for text in lines if text]
 
 
 def group_fields(group: RelayGroup) -> Fields:
     """A relay group's state. Every field is in every point, so the latest point tells the whole state:
-    texts are empty and pending_on is left out when there is nothing to say."""
+    texts are empty and pending_on is left out when there is nothing to say. `channels` lists the
+    group's channel ids, such as "channel1,channel2"."""
     return (
         Fields()
         .flag("on", group.on)
@@ -165,16 +179,17 @@ def group_fields(group: RelayGroup) -> Fields:
         .text("mode_pending", "" if group.mode_pending is None else group.mode_pending.value)
         .flag("locked", group.locked)
         .flag("switchable", group.switchable)
-        .text("channels", ",".join(str(channel) for channel in group.channels))
+        .text("channels", ",".join(_id(channel) for channel in group.channels))
     )
 
 
 def relay_harmonics_lines(serial: str, harmonics: RelayHarmonics) -> List[str]:
-    """One point per channel and harmonic: 0 is the DC component, 1 the fundamental."""
+    """One point per channel and harmonic, tagged with the channel's id and the harmonic's order:
+    0 is the DC component, 1 the fundamental."""
     lines = []
-    for channel in harmonics.channels:
+    for channel in harmonics.channels.values():
         for harmonic, (voltage, current) in enumerate(zip(channel.voltage, channel.current)):
-            tags = {"serial": serial, "channel": channel.channel, "harmonic": harmonic}
+            tags = {"serial": serial, "channel": _id(channel.channel), "harmonic": harmonic}
             lines.append(line("ion_smart_relay_harmonics", tags, Fields().number("voltage", voltage).number("current", current)))
     return [text for text in lines if text]
 
@@ -191,12 +206,13 @@ def relay_event_lines(serial: str, event: RelayEvent) -> List[str]:
         )
         if event.kind is PowerQualityKind.OTHER:
             fields.text("raw_type", event.raw_type)
-        tags = {"serial": serial, "channel": event.channel, "kind": event.kind.value}
+        tags = {"serial": serial, "channel": _id(event.channel), "kind": event.kind.value}
         lines.append(line("ion_smart_relay_power_quality", tags, fields, event.time))
     elif isinstance(event, RelayChanged):
-        for change in event.changes:
+        for change in event.changes:  # the channels that switched; before and after hold all four
             fields = Fields().flag("on", change.on).integer("index", event.index)
-            lines.append(line("ion_smart_relay_switching", {"serial": serial, "channel": change.channel}, fields, event.time))
+            tags = {"serial": serial, "channel": _id(change.channel)}
+            lines.append(line("ion_smart_relay_switching", tags, fields, event.time))
     elif isinstance(event, DeviceEvent):
         fields = (
             Fields()
@@ -445,12 +461,13 @@ class _TelegrafLevels(logging.Formatter):
 def arguments() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ion_telegraf.py",
-        description="Telegraf input for iON devices. Run it from Telegraf's execd input, with signal = \"STDIN\".",
+        description="Telegraf input for iON devices: iON Circuits and the HANblue®. Run it from Telegraf's execd input,"
+                    " with signal = \"STDIN\".",
         epilog=f"A relay's passcode comes from the environment variable {PASSCODE_VARIABLE}.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     devices = parser.add_subparsers(dest="device", required=True, metavar="DEVICE")
-    relay = devices.add_parser("relay", help="an iON Smart Relay")
+    relay = devices.add_parser("relay", help="an iON Circuits relay (the iON 4-Circuit Smart Relay)")
     relay.add_argument("address", help="the relay's IP address, such as 192.168.1.50")
     relay.add_argument("--port", type=int, help="the relay's port, if it isn't the usual one")
     relay.add_argument("--https", choices=["auto", "on", "off"], default="auto",
@@ -463,9 +480,9 @@ def arguments() -> argparse.ArgumentParser:
                        help="also the spectrum of each channel's voltage and current, at each interval")
     relay.add_argument("--state-file", metavar="FILE",
                        help="where to keep how far the events have been read, so that a restart carries on from there")
-    hanblue = devices.add_parser("hanblue", help="a HANblue meter reader")
-    hanblue.add_argument("address", help="the HANblue's IP address, such as 192.168.1.60")
-    hanblue.add_argument("--port", type=int, help="the HANblue's port, if it isn't the usual one")
+    hanblue = devices.add_parser("hanblue", help="a HANblue® meter reader")
+    hanblue.add_argument("address", help="the IP address of the HANblue®, such as 192.168.1.60")
+    hanblue.add_argument("--port", type=int, help="the port of the HANblue®, if it isn't the usual one")
     return parser
 
 
