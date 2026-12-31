@@ -138,8 +138,8 @@ def channel_reading(number: int, group: str, on: bool) -> ChannelReading:
 
 
 def two_groups() -> RelayReading:
-    """Channels 1 to 3 in group1 (on, on its schedule), channel 4 in group2 (off, manual override), as ion-lan
-    0.3 reads them: mappings keyed by id."""
+    """channel1 to channel3 in group1 (on, on its schedule) and channel4 in group2 (off, manual override), as
+    ion-lan 0.3 reads them: mappings keyed by id."""
     return RelayReading(
         time=WHEN, stale=False,
         channels={
