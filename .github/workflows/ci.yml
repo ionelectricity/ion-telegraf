@@ -1,0 +1,83 @@
+# Lints the Telegraf input, and runs its tests against simulated devices on Python 3.9 and 3.14.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# This repository and ion-lan-python are checked out side by side, as the README's "Tests" section has them.
+defaults:
+  run:
+    working-directory: ion-telegraf
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: ion-telegraf
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: python -m pip install ruff
+      - run: ruff check .
+
+  test:
+    name: Python ${{ matrix.python }}
+    # setup-python has no Python 3.9 (past its end of life) for the newest Ubuntu image.
+    runs-on: ${{ matrix.python == '3.9' && 'ubuntu-24.04' || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest Python that the input supports, and the newest.
+        python: ["3.9", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: ion-telegraf
+          persist-credentials: false
+      # ion-lan-python and its ion-lan-simulator submodule (the simulated devices) are private
+      # repositories, which this workflow's own token can't read: the ION_LAN_READ_TOKEN secret must
+      # hold a token with read access to both repositories' contents. Once they're public, no secret is needed.
+      - name: Check out ion-lan-python, with its ion-lan-simulator submodule
+        id: ion-lan
+        uses: actions/checkout@v7
+        with:
+          repository: ionelectricity/ion-lan-python
+          # ion-lan 0.3.0 is on this branch until ion-lan-python#2 and #3 are merged; then remove the ref.
+          ref: marathon/open-github-issues-lan-drivers-product-names
+          path: ion-lan-python
+          submodules: true
+          token: ${{ secrets.ION_LAN_READ_TOKEN || github.token }}
+          persist-credentials: false
+      - name: Explain a failed checkout of ion-lan-python
+        if: failure() && steps.ion-lan.outcome == 'failure'
+        env:
+          TOKEN_SET: ${{ secrets.ION_LAN_READ_TOKEN != '' }}
+        run: |
+          if [ "$TOKEN_SET" = true ]; then
+            echo "::error::Couldn't check out ion-lan-python and its ion-lan-simulator submodule with the ION_LAN_READ_TOKEN secret. Check that its token can read the contents of ionelectricity/ion-lan-python and ionelectricity/ion-lan-simulator, and that the branch in ref: still exists (once ion-lan-python#3 is merged, remove the ref)."
+          else
+            echo "::error::Couldn't check out ion-lan-python and its ion-lan-simulator submodule, which are private. Add a repository secret ION_LAN_READ_TOKEN (Settings > Secrets and variables > Actions) holding a token with read access to the contents of ionelectricity/ion-lan-python and ionelectricity/ion-lan-simulator. Pull requests from forks get no secrets, so they can't run these tests until both repositories are public."
+          fi
+          exit 1
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install pytest -e ../ion-lan-python
+      - run: python -m pytest
+        env:
+          # The simulator, for the tests that need a device: they're skipped without it, and fail if it's missing.
+          ION_LAN_SIMULATOR: ../ion-lan-python/ion-lan-simulator/simulator/ion_sim.py
