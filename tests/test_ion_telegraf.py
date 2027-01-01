@@ -1,21 +1,26 @@
-"""Tests of ion_telegraf.py: its line protocol, and the program against the ion-lan simulator.
+"""Tests of ion_telegraf.py: its line protocol, and the program against the device simulator.
 
 The simulator tests run only when ION_LAN_SIMULATOR names simulator/ion_sim.py in
-the ion-lan repository. They run the program as Telegraf's execd input does: a
-newline on stdin asks for metrics, and closing stdin stops it.
+ion-lan-simulator, which ion-lan-python has as a git submodule. They run the program
+as Telegraf's execd input does: a newline on stdin asks for metrics, and closing
+stdin stops it.
 
-    ION_LAN_SIMULATOR=../ion-lan/simulator/ion_sim.py python -m pytest
+    ION_LAN_SIMULATOR=../ion-lan-python/ion-lan-simulator/simulator/ion_sim.py python -m pytest
+
+The simulator's own control requests (/__sim/control) number channels and groups
+as the device does, from 1; what the program writes names them by id.
 """
 
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
 import time
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
@@ -24,10 +29,25 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from ion_lan import RelayGroup, RelayMode  # noqa: E402
+from ion_lan import (  # noqa: E402
+    Channel,
+    ChannelHarmonics,
+    ChannelReading,
+    DeviceEvent,
+    DeviceEventKind,
+    Group,
+    PowerQualityEvent,
+    PowerQualityKind,
+    RelayChange,
+    RelayChanged,
+    RelayGroup,
+    RelayHarmonics,
+    RelayMode,
+    RelayReading,
+)
 
 import ion_telegraf  # noqa: E402
-from ion_telegraf import Fields, group_fields, line  # noqa: E402
+from ion_telegraf import Fields, group_fields, line, relay_event_lines, relay_harmonics_lines, relay_reading_lines  # noqa: E402
 
 PROGRAM = ROOT / "ion_telegraf.py"
 SIMULATOR = os.environ.get("ION_LAN_SIMULATOR")
@@ -84,28 +104,137 @@ def test_line_protocol_times_in_nanoseconds() -> None:
 
 
 def test_group_fields_tell_the_whole_state() -> None:
-    quiet = RelayGroup(group=1, channels=(1, 2, 3), on=True, pending=None, mode=RelayMode.SCHEDULE,
-                       mode_cause=None, mode_pending=None)
+    quiet = RelayGroup(group="group1", channels=("channel1", "channel2", "channel3"), on=True, pending=None,
+                       mode=RelayMode.SCHEDULE, mode_cause=None, mode_pending=None)
     assert group_fields(quiet) == {
         "on": 1, "pending": 0, "mode": "schedule", "mode_cause": "", "mode_pending": "",
-        "locked": 0, "switchable": 0, "channels": "1,2,3",
+        "locked": 0, "switchable": 0, "channels": "channel1,channel2,channel3",
     }
-    tripped = RelayGroup(group=2, channels=(4,), on=False, pending=True, mode=RelayMode.FAULT,
+    tripped = RelayGroup(group=Group.GROUP2, channels=(Channel.CHANNEL4,), on=False, pending=True, mode=RelayMode.FAULT,
                          mode_cause="overvoltage", mode_pending=RelayMode.MANUAL_OVERRIDE)
     assert group_fields(tripped) == {
         "on": 0, "pending": 1, "pending_on": 1, "mode": "fault", "mode_cause": "overvoltage",
-        "mode_pending": "manual_override", "locked": 1, "switchable": 0, "channels": "4",
+        "mode_pending": "manual_override", "locked": 1, "switchable": 0, "channels": "channel4",
     }
-    text = line("ion_smart_relay_group", {"serial": "S1", "group": 1}, group_fields(quiet))
-    assert text == ('ion_smart_relay_group,group=1,serial=S1 on=1i,pending=0i,mode="schedule",mode_cause="",'
-                    'mode_pending="",locked=0i,switchable=0i,channels="1,2,3"\n')
-    assert parse(text)[2]["channels"] == '"1,2,3"'
+    text = line("ion_smart_relay_group", {"serial": "S1", "group": "group1"}, group_fields(quiet))
+    assert text == ('ion_smart_relay_group,group=group1,serial=S1 on=1i,pending=0i,mode="schedule",mode_cause="",'
+                    'mode_pending="",locked=0i,switchable=0i,channels="channel1,channel2,channel3"\n')
+    assert parse(text)[2]["channels"] == '"channel1,channel2,channel3"'
+
+
+# Points from ion-lan's readings and events: channels and relay groups by id (ion-lan#7)
+
+WHEN = datetime(2026, 12, 31, 9, 30, tzinfo=timezone.utc)
+WHEN_NS = int(WHEN.timestamp()) * 1_000_000_000
+
+
+def channel_reading(number: int, group: str, on: bool) -> ChannelReading:
+    """A channel whose measurements carry its number, so that a point shows which channel's values it holds."""
+    return ChannelReading(
+        channel=f"channel{number}", group=group, relay_on=on, voltage=230.0 + number, current=float(number),
+        active_power=100.0 * number, apparent_power=110.0 * number, power_factor=0.9, frequency=50.0,
+        energy_imported=1000.0 * number, energy_exported=0.0, voltage_thd=0.01, current_thd=0.02,
+    )
+
+
+def two_groups() -> RelayReading:
+    """channel1 to channel3 in group1 (on, on its schedule) and channel4 in group2 (off, manual override), as
+    ion-lan 0.3 reads them: mappings keyed by id."""
+    return RelayReading(
+        time=WHEN, stale=False,
+        channels={
+            "channel1": channel_reading(1, "group1", True),
+            "channel2": channel_reading(2, "group1", True),
+            "channel3": channel_reading(3, "group1", True),
+            Channel.CHANNEL4: channel_reading(4, "group2", False),
+        },
+        groups={
+            "group1": RelayGroup(group="group1", channels=("channel1", "channel2", "channel3"), on=True, pending=None,
+                                 mode=RelayMode.SCHEDULE, mode_cause=None, mode_pending=None),
+            Group.GROUP2: RelayGroup(group=Group.GROUP2, channels=(Channel.CHANNEL4,), on=False, pending=None,
+                                     mode=RelayMode.MANUAL_OVERRIDE, mode_cause=None, mode_pending=None),
+        },
+        active_power=600.0, energy_imported=6000.0, energy_exported=0.0,
+    )
+
+
+def test_reading_points_are_tagged_with_channel_and_group_ids() -> None:
+    lines = relay_reading_lines("S1", two_groups())
+    assert lines[0].startswith("ion_smart_relay,channel=channel1,group=group1,serial=S1 voltage=231.0,current=1.0,")
+    points = [parse(text) for text in lines]
+    assert [(name, tags) for name, tags, _, _ in points] == [
+        ("ion_smart_relay", {"channel": "channel1", "group": "group1", "serial": "S1"}),
+        ("ion_smart_relay", {"channel": "channel2", "group": "group1", "serial": "S1"}),
+        ("ion_smart_relay", {"channel": "channel3", "group": "group1", "serial": "S1"}),
+        ("ion_smart_relay", {"channel": "channel4", "group": "group2", "serial": "S1"}),
+        ("ion_smart_relay_group", {"group": "group1", "serial": "S1"}),
+        ("ion_smart_relay_group", {"group": "group2", "serial": "S1"}),
+    ]
+    # Each point holds its own channel's or group's values: the loops take the mappings' values, not their ids.
+    assert [fields["voltage"] for _, _, fields, _ in points[:4]] == ["231.0", "232.0", "233.0", "234.0"]
+    assert [fields["relay_on"] for _, _, fields, _ in points[:4]] == ["1i", "1i", "1i", "0i"]
+    assert [fields["channels"] for _, _, fields, _ in points[4:]] == ['"channel1,channel2,channel3"', '"channel4"']
+    assert [fields["mode"] for _, _, fields, _ in points[4:]] == ['"schedule"', '"manual_override"']
+
+
+def test_harmonics_points_are_tagged_with_channel_ids_and_orders() -> None:
+    harmonics = RelayHarmonics(stale=False, channels={
+        f"channel{n}": ChannelHarmonics(channel=f"channel{n}", voltage=tuple(float(100 * n + h) for h in range(51)),
+                                        current=tuple(float(1000 * n + h) for h in range(51)))
+        for n in (1, 2, 3, 4)
+    })
+    points = [parse(text) for text in relay_harmonics_lines("S1", harmonics)]
+    assert [(tags["channel"], tags["harmonic"]) for _, tags, _, _ in points] == [
+        (f"channel{n}", str(h)) for n in (1, 2, 3, 4) for h in range(51)
+    ]
+    assert points[51 + 3] == ("ion_smart_relay_harmonics", {"channel": "channel2", "harmonic": "3", "serial": "S1"},
+                              {"voltage": "203.0", "current": "2003.0"}, None)
+
+
+def test_event_points_are_tagged_with_channel_ids() -> None:
+    changed = RelayChanged(
+        index=7, time=WHEN,
+        before={"channel1": True, "channel2": True, "channel3": False, "channel4": False},
+        after={"channel1": True, "channel2": False, "channel3": True, "channel4": False},
+        changes=(RelayChange(channel="channel2", on=False), RelayChange(channel=Channel.CHANNEL3, on=True)),
+    )
+    assert [parse(text) for text in relay_event_lines("S1", changed)] == [
+        ("ion_smart_relay_switching", {"channel": "channel2", "serial": "S1"}, {"on": "0i", "index": "7i"}, WHEN_NS),
+        ("ion_smart_relay_switching", {"channel": "channel3", "serial": "S1"}, {"on": "1i", "index": "7i"}, WHEN_NS),
+    ]
+    dip = PowerQualityEvent(
+        index=3, time=WHEN, start=WHEN - timedelta(seconds=0.07), channel="channel3", kind=PowerQualityKind.DIP,
+        raw_type="DIP", duration=0.07, voltage=175.5, steady_state_change=4.0,
+    )
+    assert [parse(text) for text in relay_event_lines("S1", dip)] == [
+        ("ion_smart_relay_power_quality", {"channel": "channel3", "kind": "dip", "serial": "S1"},
+         {"duration": "0.07", "voltage": "175.5", "steady_state_change": "4.0", "index": "3i"}, WHEN_NS),
+    ]
+    power_up = DeviceEvent(index=8, time=WHEN, kind=DeviceEventKind.POWER_UP, raw_type="POWERUP",
+                           clock_before=None, clock_after=None)
+    assert [parse(text) for text in relay_event_lines("S1", power_up)] == [
+        ("ion_smart_relay_device_event", {"kind": "power_up", "serial": "S1"}, {"index": "8i"}, WHEN_NS),
+    ]
+
+
+def test_an_ion_lan_without_ids_is_refused(tmp_path: Path) -> None:
+    """ion-lan 0.2 numbers channels and groups and has no Channel or Group: the program says what it needs and stops,
+    before it reads a device."""
+    (tmp_path / "ion_lan").mkdir()
+    (tmp_path / "ion_lan" / "__init__.py").write_text('__version__ = "0.2.0"\n', encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, str(PROGRAM), "relay", "10.0.0.2"], capture_output=True, text=True, timeout=20,
+        env={**os.environ, "PYTHONPATH": str(tmp_path)},
+    )
+    assert (result.returncode, result.stdout) == (2, "")
+    assert result.stderr == ("E! ion_telegraf.py needs the ion-lan package, version 0.3, which names channels and relay"
+                             " groups by id (found 0.2.0).\n")
 
 
 # The program against the simulator
 
 class Simulator:
-    """A simulated device from the ion-lan repository, on a free local port."""
+    """A simulated device from ion-lan-simulator, on a free local port."""
 
     def __init__(self, *args: str) -> None:
         assert SIMULATOR
@@ -211,8 +340,20 @@ def started(program: Program) -> None:
 
 
 def latest_groups(points: List[Point]) -> Dict[str, Dict[str, str]]:
-    """The fields of the last point of each group, by group number."""
+    """The fields of the last point of each group, by group id."""
     return {tags["group"]: fields for _, tags, fields, _ in measurements(points, "ion_smart_relay_group")}
+
+
+IDS = {"channel": re.compile(r"channel[1-4]"), "group": re.compile(r"group[1-4]")}
+
+
+def assert_ids(points: List[Point]) -> None:
+    """Every channel and group in the points is named by its id, never by a number (ion-lan#7)."""
+    assert points
+    for _, tags, fields, _ in points:
+        for name, pattern in IDS.items():
+            assert name not in tags or pattern.fullmatch(tags[name]), tags
+        assert "channels" not in fields or re.fullmatch(r'"channel[1-4](,channel[1-4])*"', fields["channels"]), fields
 
 
 QUIET_GROUP = {"pending": "0i", "mode_cause": '""', "mode_pending": '""', "locked": "0i", "switchable": "0i"}
@@ -223,9 +364,11 @@ def test_relay_readings(grouped: Simulator) -> None:
     program = Program(*relay_args(grouped, "--no-events"))
     points = program.points(lambda found: len(measurements(found, "ion_smart_relay_group")) >= 2)
     assert program.stop() == (0, "")
+    assert_ids(points)
     readings = measurements(points, "ion_smart_relay")[:4]
     assert [tags for _, tags, _, _ in readings] == [
-        {"channel": str(n), "group": group, "serial": "SIM00001"} for n, group in ((1, "1"), (2, "1"), (3, "1"), (4, "2"))
+        {"channel": f"channel{n}", "group": group, "serial": "SIM00001"}
+        for n, group in ((1, "group1"), (2, "group1"), (3, "group1"), (4, "group2"))
     ]
     first = readings[0][2]
     assert set(first) == {
@@ -238,9 +381,11 @@ def test_relay_readings(grouped: Simulator) -> None:
     assert all(when is None for _, _, _, when in readings)  # Telegraf gives them the time it gathers them
 
     groups = measurements(points, "ion_smart_relay_group")[:2]
-    assert [tags for _, tags, _, _ in groups] == [{"group": "1", "serial": "SIM00001"}, {"group": "2", "serial": "SIM00001"}]
-    assert groups[0][2] == {"on": "1i", "mode": '"schedule"', "channels": '"1,2,3"', **QUIET_GROUP}
-    assert groups[1][2] == {"on": "0i", "mode": '"schedule"', "channels": '"4"', **QUIET_GROUP}
+    assert [tags for _, tags, _, _ in groups] == [
+        {"group": "group1", "serial": "SIM00001"}, {"group": "group2", "serial": "SIM00001"},
+    ]
+    assert groups[0][2] == {"on": "1i", "mode": '"schedule"', "channels": '"channel1,channel2,channel3"', **QUIET_GROUP}
+    assert groups[1][2] == {"on": "0i", "mode": '"schedule"', "channels": '"channel4"', **QUIET_GROUP}
     assert all(when is None for _, _, _, when in groups)
 
 
@@ -249,22 +394,26 @@ def test_group_points_follow_the_relay(grouped: Simulator) -> None:
     """Locks, causes and an installer's regrouping show at the next intervals; nothing is switched."""
     program = Program(*relay_args(grouped, "--no-events"))
     program.points(lambda found: len(measurements(found, "ion_smart_relay_group")) >= 2)
-    grouped.control({"fault": {"2": "overvoltage"}, "chip_mode": {"1": "managed_demandcontrol"}})
-    points = program.points(lambda found: latest_groups(found).get("2", {}).get("mode") == '"fault"'
-                            and latest_groups(found).get("1", {}).get("mode") == '"managed"')
+    grouped.control({"fault": {"2": "overvoltage"}, "chip_mode": {"1": "managed_demandcontrol"}})  # group2, group1
+    points = program.points(lambda found: latest_groups(found).get("group2", {}).get("mode") == '"fault"'
+                            and latest_groups(found).get("group1", {}).get("mode") == '"managed"')
     groups = latest_groups(points)
-    assert groups["1"] == {**groups["1"], "mode_cause": '"demandcontrol"', "locked": "0i", "switchable": "0i"}
-    assert groups["2"] == {**groups["2"], "on": "0i", "mode_cause": '"overvoltage"', "locked": "1i", "switchable": "0i"}
+    assert groups["group1"] == {**groups["group1"], "mode_cause": '"demandcontrol"', "locked": "0i", "switchable": "0i"}
+    assert groups["group2"] == {**groups["group2"], "on": "0i", "mode_cause": '"overvoltage"', "locked": "1i",
+                                "switchable": "0i"}
 
-    grouped.control({"local_control": {"1": True}})
-    points = program.points(lambda found: latest_groups(found).get("1", {}).get("mode") == '"local_control"')
-    assert latest_groups(points)["1"]["locked"] == "1i"
+    grouped.control({"local_control": {"1": True}})  # someone switches group1 on the panel
+    points = program.points(lambda found: latest_groups(found).get("group1", {}).get("mode") == '"local_control"')
+    assert latest_groups(points)["group1"]["locked"] == "1i"
 
-    grouped.control({"groups": [1, 2, 2, 3]})  # an installer regroups the channels
-    points = program.points(lambda found: set(latest_groups(found)) == {"1", "2", "3"})
+    grouped.control({"groups": [1, 2, 2, 3]})  # an installer regroups the channels: group1, group2, group2, group3
+    points = program.points(lambda found: set(latest_groups(found)) == {"group1", "group2", "group3"})
+    assert_ids(points)
     readings = measurements(points, "ion_smart_relay")[-4:]
-    assert [tags["group"] for _, tags, _, _ in readings] == ["1", "2", "2", "3"]
-    assert [latest_groups(points)[n]["channels"] for n in ("1", "2", "3")] == ['"1"', '"2,3"', '"4"']
+    assert [tags["group"] for _, tags, _, _ in readings] == ["group1", "group2", "group2", "group3"]
+    assert [latest_groups(points)[group]["channels"] for group in ("group1", "group2", "group3")] == [
+        '"channel1"', '"channel2,channel3"', '"channel4"',
+    ]
     code, errors = program.stop()
     assert code == 0 and "E!" not in errors, errors
     assert set(grouped.requests()) <= READS  # read only: no PATCH, no other write
@@ -284,10 +433,10 @@ def test_relay_harmonics(relay: Simulator) -> None:
     assert program.stop() == (0, "")
     harmonics = measurements(points, "ion_smart_relay_harmonics")[: 4 * 51]
     assert [(tags["channel"], tags["harmonic"]) for _, tags, _, _ in harmonics] == [
-        (str(channel), str(harmonic)) for channel in (1, 2, 3, 4) for harmonic in range(51)
+        (f"channel{channel}", str(harmonic)) for channel in (1, 2, 3, 4) for harmonic in range(51)
     ]
     assert all(set(fields) == {"voltage", "current"} and "." in fields["voltage"] for _, _, fields, _ in harmonics)
-    fundamental = harmonics[1]  # channel 1, harmonic 1
+    fundamental = harmonics[1]  # channel1, harmonic 1
     assert 0.3 < float(fundamental[2]["voltage"]) < 0.4
     assert all(when is None for _, _, _, when in harmonics)
 
@@ -298,20 +447,21 @@ def test_relay_events(relay: Simulator) -> None:
     started(program)
     before = time.time()
     relay.control({
-        "pq_event": {"channel": 3, "type": "DIP", "duration": 70, "value": 175.5, "dvss": 4},
-        "timetable": {"1": False},  # group 1 (channel 1) is on its schedule, whose next event switches it off
+        "pq_event": {"channel": 3, "type": "DIP", "duration": 70, "value": 175.5, "dvss": 4},  # on channel3
+        "timetable": {"1": False},  # group1 (channel1) is on its schedule, whose next event switches it off
     })
     points = program.points(lambda found: bool(
         measurements(found, "ion_smart_relay_power_quality") and measurements(found, "ion_smart_relay_switching")
     ))
     assert program.stop() == (0, "")
     assert set(relay.requests()) <= READS
+    assert_ids(points)
     (dip,) = measurements(points, "ion_smart_relay_power_quality")
-    assert dip[1] == {"channel": "3", "kind": "dip", "serial": "SIM00001"}
+    assert dip[1] == {"channel": "channel3", "kind": "dip", "serial": "SIM00001"}
     assert dip[2] == {"duration": "0.07", "voltage": "175.5", "steady_state_change": "4.0", "index": "0i"}
     assert dip[3] is not None and before - 5 < dip[3] / 1e9 < time.time() + 5
     (switch,) = measurements(points, "ion_smart_relay_switching")
-    assert switch[1] == {"channel": "1", "serial": "SIM00001"}
+    assert switch[1] == {"channel": "channel1", "serial": "SIM00001"}
     assert switch[2]["on"] == "0i"
 
 
@@ -332,7 +482,7 @@ def test_the_state_file_carries_on_after_a_restart(relay: Simulator, tmp_path: P
     points = program.points(lambda found: bool(measurements(found, "ion_smart_relay_power_quality")))
     assert program.stop() == (0, "")
     (interruption,) = measurements(points, "ion_smart_relay_power_quality")
-    assert interruption[1] == {"channel": "4", "kind": "interruption", "serial": "SIM00001"}
+    assert interruption[1] == {"channel": "channel4", "kind": "interruption", "serial": "SIM00001"}
     assert interruption[2]["index"] == "1i"
     assert json.loads(state.read_text())["power_quality"] == 2
 
